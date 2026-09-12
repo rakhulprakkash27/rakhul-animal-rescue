@@ -1,10 +1,16 @@
 import { useState } from 'react'
+import { useAuth } from '../context/AuthContext.jsx'
 
 export default function Login() {
+	const { signIn } = useAuth()
 	const [signedIn, setSignedIn] = useState(false)
 
 	function handleSubmit(event) {
 		event.preventDefault()
+		const formData = new FormData(event.currentTarget)
+		const email = formData.get('email')
+		const name = email.split('@')[0].replace(/[._-]+/g, ' ')
+		signIn({ email, name })
 		setSignedIn(true)
 	}
 
