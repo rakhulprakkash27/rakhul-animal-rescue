@@ -1,0 +1,1 @@
+export function getAdminDashboard(_request, response) { response.json({}) }

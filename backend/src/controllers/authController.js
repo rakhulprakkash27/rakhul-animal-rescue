@@ -1,0 +1,1 @@
+export function login(_request, response) { response.json({ message: 'Authentication is not configured yet.' }) }

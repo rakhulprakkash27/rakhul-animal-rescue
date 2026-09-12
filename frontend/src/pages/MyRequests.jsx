@@ -1,0 +1,1 @@
+export default function MyRequests() { return <main><h1>My requests</h1></main> }

@@ -1,0 +1,1 @@
+export default function RescueProfile() { return <main><h1>Rescue profile</h1></main> }

@@ -1,0 +1,1 @@
+export default function RescueRequests() { return <main><h1>Rescue requests</h1></main> }

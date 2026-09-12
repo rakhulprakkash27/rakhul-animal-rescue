@@ -1,0 +1,1 @@
+export default function RequestDetails() { return <main><h1>Request details</h1></main> }

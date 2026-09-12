@@ -1,0 +1,1 @@
+export default function AllRequests() { return <main><h1>All requests</h1></main> }

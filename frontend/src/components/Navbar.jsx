@@ -1,0 +1,3 @@
+export default function Navbar() {
+  return <header className="navbar"><a className="brand" href="/"><span className="brand-mark">✦</span><span>Rescue <span>Connection</span></span></a><nav aria-label="Main navigation"><a href="#how-it-works">How it works</a><a href="#impact">Our impact</a><a href="/login">Sign in</a><a className="nav-cta" href="/report">Report an animal <span aria-hidden="true">↗</span></a></nav></header>
+}

@@ -1,0 +1,1 @@
+export default function RescueDashboard() { return <main><h1>Rescue dashboard</h1></main> }
