@@ -58,6 +58,13 @@ async function storeImageBuffer(buffer, mimeType) {
 		}
 	}
 
+	// Guard against read-only serverless filesystems (e.g. Vercel Functions)
+	if (process.env.VERCEL === '1') {
+		const error = new Error('Image storage is not configured on this server. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET.')
+		error.status = 503
+		throw error
+	}
+
 	// Graceful local storage fallback for dev when Cloudinary env vars are unset
 	const filename = `${randomUUID()}.${ALLOWED_IMAGE_MIME_TYPES[mimeType]}`
 	await mkdir(uploadsDirectory, { recursive: true })

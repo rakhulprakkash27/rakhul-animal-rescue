@@ -5,7 +5,7 @@ import { rateLimit } from 'express-rate-limit'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isCloudinaryConfigured } from './config/cloudinary.js'
-import { getDatabaseStatus } from './config/db.js'
+import { connectDatabase, getDatabaseStatus } from './config/db.js'
 import { isOriginAllowed } from './config/security.js'
 import authRoutes from './routes/authRoutes.js'
 import rescueRoutes from './routes/rescueRoutes.js'
@@ -68,14 +68,42 @@ app.use(
 	}),
 )
 
-app.get('/api/health', (_request, response) => {
-	const db = getDatabaseStatus()
-	response.json({
+app.get('/api/health', async (_request, response) => {
+	let db = getDatabaseStatus()
+	if (!db.connected && process.env.MONGO_URI) {
+		try {
+			db = await connectDatabase()
+		} catch (error) {
+			return response.status(503).json({
+				status: 'degraded',
+				database: { ...getDatabaseStatus(), error: error.message },
+				cloudinary: isCloudinaryConfigured(),
+				timestamp: new Date().toISOString(),
+			})
+		}
+	}
+	return response.json({
 		status: db.connected ? 'ok' : 'degraded',
 		database: db,
 		cloudinary: isCloudinaryConfigured(),
 		timestamp: new Date().toISOString(),
 	})
+})
+
+// Ensure MongoDB is connected on every API call (required for serverless cold starts)
+app.use('/api', async (request, response, next) => {
+	if (request.path === '/health' || request.path.startsWith('/assistant')) {
+		return next()
+	}
+	try {
+		await connectDatabase()
+		return next()
+	} catch (error) {
+		console.error('Database connection failed:', error.message)
+		return response.status(503).json({
+			message: error.message || 'Database service is temporarily unavailable. Please try again shortly.',
+		})
+	}
 })
 
 app.get('/api/stats', getPublicStats)
