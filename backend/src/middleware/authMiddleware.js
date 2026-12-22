@@ -20,13 +20,16 @@ export async function requireAuth(request, response, next) {
 			return response.status(401).json({ message: 'Your session is invalid. Please sign in again.' })
 		}
 		const user = await User.findById(payload.sub)
-		if (!user) return response.status(401).json({ message: 'Your account is no longer available.' })
+		if (!user || user.isActive === false) {
+			return response.status(401).json({ message: 'Your account is no longer available.' })
+		}
 		request.user = {
 			id: user.id,
 			name: user.name,
 			email: user.email,
 			phone: user.phone,
 			role: user.role,
+			teamId: user.team ? user.team.toString() : null,
 		}
 		return next()
 	} catch (error) {

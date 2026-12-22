@@ -1,13 +1,25 @@
 import react from '@vitejs/plugin-react'
+import tailwindcss from '@tailwindcss/vite'
 import { defineConfig } from 'vite'
 
-// https://vite.dev/config/
 export default defineConfig({
-  plugins: [react()],
-  server: {
-    proxy: {
-      '/api': 'http://localhost:5000',
-      '/uploads': 'http://localhost:5000',
-    },
-  },
+	plugins: [react(), tailwindcss()],
+	server: {
+		port: 5173,
+		proxy: {
+			'/api': {
+				target: 'http://localhost:5000',
+				changeOrigin: true,
+			},
+			'/uploads': {
+				target: 'http://localhost:5000',
+				changeOrigin: true,
+			},
+			'/socket.io': {
+				target: 'http://localhost:5000',
+				ws: true,
+				changeOrigin: true,
+			},
+		},
+	},
 })

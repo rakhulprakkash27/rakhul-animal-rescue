@@ -2,60 +2,109 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+	deleteCloudinaryImage,
+	isCloudinaryConfigured,
+	uploadBufferToCloudinary,
+} from '../config/cloudinary.js'
 import { Notification } from '../models/Notification.js'
 import { RescueRequest } from '../models/RescueRequest.js'
-import { sendReportEmails } from '../services/notificationService.js'
-import { rescueTeams } from './teamController.js'
+import { RescueTeam } from '../models/RescueTeam.js'
+import { User } from '../models/User.js'
+import { createAppNotification, sendReportEmails } from '../services/notificationService.js'
+import { emitAll, emitToRooms } from '../socket/socket.js'
+import {
+	ALL_STATUSES,
+	ALLOWED_IMAGE_MIME_TYPES,
+	ANIMAL_CONDITIONS,
+	EMERGENCY_LEVELS,
+	MAX_IMAGE_BYTES,
+	escapeRegex,
+	isValidObjectId,
+	normalizeString,
+	parseCoordinates,
+	validateImageSignature,
+} from '../utils/validators.js'
 
 const uploadsDirectory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../uploads')
-const allowedStatuses = ['Submitted', 'Pending Verification', 'Verified', 'Alert Sent', 'Team Assigned', 'Accepted', 'Rescue in Progress', 'Rescued', 'Completed', 'Rejected']
-const imageTypes = {
-	'image/jpeg': 'jpg',
-	'image/png': 'png',
-	'image/webp': 'webp',
-}
-const maxImageBytes = 10 * 1024 * 1024
 
-async function storeAnimalImage(dataUrl) {
-	if (!dataUrl) return ''
-
-	const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(dataUrl)
-	if (!match || !imageTypes[match[1]]) {
+async function storeImageBuffer(buffer, mimeType) {
+	if (!ALLOWED_IMAGE_MIME_TYPES[mimeType]) {
 		const error = new Error('Upload a JPG, PNG, or WebP animal image.')
 		error.status = 400
 		throw error
 	}
-
-	const imageBuffer = Buffer.from(match[2], 'base64')
-	if (!imageBuffer.length || imageBuffer.length > maxImageBytes) {
+	if (!buffer.length || buffer.length > MAX_IMAGE_BYTES) {
 		const error = new Error('Animal images must be 10 MB or smaller.')
 		error.status = 400
 		throw error
 	}
-	const validSignature = match[1] === 'image/jpeg'
-		? imageBuffer[0] === 0xff && imageBuffer[1] === 0xd8 && imageBuffer[2] === 0xff
-		: match[1] === 'image/png'
-			? imageBuffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
-			: imageBuffer.subarray(0, 4).toString() === 'RIFF'
-				&& imageBuffer.subarray(8, 12).toString() === 'WEBP'
-	if (!validSignature) {
+	if (!validateImageSignature(buffer, mimeType)) {
 		const error = new Error('The image file does not match its selected image type.')
 		error.status = 400
 		throw error
 	}
 
-	const filename = `${randomUUID()}.${imageTypes[match[1]]}`
+	const imageHash = createHash('sha256').update(buffer).digest('hex')
+
+	// Prefer Cloudinary for permanent cloud storage (ideal for Render/Vercel deployments)
+	if (isCloudinaryConfigured()) {
+		const uploaded = await uploadBufferToCloudinary(buffer, 'animal-rescue-connection')
+		return {
+			imagePath: uploaded.url,
+			imagePublicId: uploaded.publicId,
+			imageStorage: 'cloudinary',
+			imageHash,
+		}
+	}
+
+	// Graceful local storage fallback for dev when Cloudinary env vars are unset
+	const filename = `${randomUUID()}.${ALLOWED_IMAGE_MIME_TYPES[mimeType]}`
 	await mkdir(uploadsDirectory, { recursive: true })
-	await writeFile(path.join(uploadsDirectory, filename), imageBuffer, { flag: 'wx' })
-	return `/uploads/${filename}`
+	await writeFile(path.join(uploadsDirectory, filename), buffer, { flag: 'wx' })
+	return {
+		imagePath: `/uploads/${filename}`,
+		imagePublicId: '',
+		imageStorage: 'local',
+		imageHash,
+	}
 }
 
-async function removeStoredImage(imagePath) {
-	if (!imagePath) return
-	try {
-		await unlink(path.join(uploadsDirectory, path.basename(imagePath)))
-	} catch (error) {
-		if (error.code !== 'ENOENT') console.error('Unable to remove unused report image:', error.message)
+async function storeAnimalImageFromRequest(request) {
+	// Option 1: multipart/form-data via multer
+	if (request.file?.buffer) {
+		return storeImageBuffer(request.file.buffer, request.file.mimetype)
+	}
+
+	// Option 2: base64 imageDataUrl in JSON
+	const dataUrl = request.body?.imageDataUrl
+	if (!dataUrl) {
+		return { imagePath: '', imagePublicId: '', imageStorage: '', imageHash: '' }
+	}
+
+	const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(dataUrl)
+	if (!match || !ALLOWED_IMAGE_MIME_TYPES[match[1]]) {
+		const error = new Error('Upload a JPG, PNG, or WebP animal image.')
+		error.status = 400
+		throw error
+	}
+
+	const buffer = Buffer.from(match[2], 'base64')
+	return storeImageBuffer(buffer, match[1])
+}
+
+async function removeStoredImage(stored) {
+	if (!stored?.imagePath) return
+	if (stored.imageStorage === 'cloudinary' && stored.imagePublicId) {
+		await deleteCloudinaryImage(stored.imagePublicId)
+		return
+	}
+	if (stored.imageStorage === 'local') {
+		try {
+			await unlink(path.join(uploadsDirectory, path.basename(stored.imagePath)))
+		} catch (error) {
+			if (error.code !== 'ENOENT') console.error('Unable to remove unused report image:', error.message)
+		}
 	}
 }
 
@@ -63,9 +112,85 @@ function serializeReport(report) {
 	return report.toJSON()
 }
 
-export async function listRescueRequests(_request, response, next) {
+export async function getPublicStats(_request, response, next) {
 	try {
-		const reports = await RescueRequest.find().sort({ createdAt: -1 }).limit(200)
+		const [totalReports, rescuedCount, activeRescues, teamCount, userCount] = await Promise.all([
+			RescueRequest.countDocuments({ status: { $ne: 'Rejected' } }),
+			RescueRequest.countDocuments({ status: { $in: ['Rescued', 'Completed'] } }),
+			RescueRequest.countDocuments({ status: { $nin: ['Rescued', 'Completed', 'Rejected'] } }),
+			RescueTeam.countDocuments({ available: true }),
+			User.countDocuments({ role: 'user' }),
+		])
+		const successRate = totalReports > 0 ? Math.round((rescuedCount / totalReports) * 100) : 0
+		return response.json({
+			totalReports,
+			rescuedCount,
+			activeRescues,
+			teamCount,
+			userCount,
+			successRate,
+		})
+	} catch (error) {
+		return next(error)
+	}
+}
+
+export async function listRescueRequests(request, response, next) {
+	try {
+		const { search, status, animalType, emergencyLevel, assignedTeamId, scope } = request.query
+		const filter = {}
+
+		if (status && status !== 'all') {
+			if (status === 'Pending') {
+				filter.status = { $in: ['Pending', 'Submitted', 'Pending Verification', 'Verified', 'Alert Sent'] }
+			} else if (status === 'Accepted') {
+				filter.status = { $in: ['Accepted', 'Team Assigned'] }
+			} else if (status === 'In Progress') {
+				filter.status = { $in: ['In Progress', 'Rescue in Progress'] }
+			} else if (status === 'Rescued') {
+				filter.status = { $in: ['Rescued', 'Completed'] }
+			} else {
+				filter.status = String(status)
+			}
+		}
+
+		if (animalType) filter.animalType = String(animalType)
+		if (emergencyLevel) filter.emergencyLevel = String(emergencyLevel)
+
+		if (assignedTeamId === 'unassigned') {
+			filter.assignedTeam = null
+		} else if (assignedTeamId && isValidObjectId(assignedTeamId)) {
+			filter.assignedTeam = assignedTeamId
+		}
+
+		// Rescue team view scope shortcuts
+		if (request.user.role === 'rescue' && scope === 'assigned' && request.user.teamId) {
+			filter.assignedTeam = request.user.teamId
+		} else if (request.user.role === 'rescue' && scope === 'open') {
+			filter.$or = [
+				{ assignedTeam: null },
+				...(request.user.teamId ? [{ assignedTeam: request.user.teamId }] : []),
+			]
+			filter.status = filter.status || { $nin: ['Rejected'] }
+		}
+
+		if (search && String(search).trim()) {
+			const regex = new RegExp(escapeRegex(String(search).trim()), 'i')
+			const searchClause = [
+				{ location: regex },
+				{ animalType: regex },
+				{ reporterName: regex },
+				{ assignedTeamName: regex },
+				{ description: regex },
+			]
+			if (isValidObjectId(String(search).trim())) {
+				searchClause.push({ _id: String(search).trim() })
+			}
+			filter.$and = [...(filter.$and || []), { $or: searchClause }]
+		}
+
+		const limit = Math.min(Math.max(Number(request.query.limit) || 200, 1), 500)
+		const reports = await RescueRequest.find(filter).sort({ createdAt: -1 }).limit(limit)
 		return response.json(reports)
 	} catch (error) {
 		return next(error)
@@ -74,7 +199,38 @@ export async function listRescueRequests(_request, response, next) {
 
 export async function listMyRescueRequests(request, response, next) {
 	try {
-		const reports = await RescueRequest.find({ owner: request.user.id }).sort({ createdAt: -1 })
+		const { search, status } = request.query
+		const filter = { owner: request.user.id }
+
+		if (status && status !== 'all') {
+			if (status === 'Pending') {
+				filter.status = { $in: ['Pending', 'Submitted', 'Pending Verification', 'Verified', 'Alert Sent'] }
+			} else if (status === 'Accepted') {
+				filter.status = { $in: ['Accepted', 'Team Assigned'] }
+			} else if (status === 'In Progress') {
+				filter.status = { $in: ['In Progress', 'Rescue in Progress'] }
+			} else if (status === 'Rescued') {
+				filter.status = { $in: ['Rescued', 'Completed'] }
+			} else {
+				filter.status = String(status)
+			}
+		}
+
+		if (search && String(search).trim()) {
+			const regex = new RegExp(escapeRegex(String(search).trim()), 'i')
+			const searchClause = [
+				{ location: regex },
+				{ animalType: regex },
+				{ description: regex },
+				{ assignedTeamName: regex },
+			]
+			if (isValidObjectId(String(search).trim())) {
+				searchClause.push({ _id: String(search).trim() })
+			}
+			filter.$or = searchClause
+		}
+
+		const reports = await RescueRequest.find(filter).sort({ createdAt: -1 })
 		return response.json(reports)
 	} catch (error) {
 		return next(error)
@@ -83,6 +239,9 @@ export async function listMyRescueRequests(request, response, next) {
 
 export async function getRescueRequest(request, response, next) {
 	try {
+		if (!isValidObjectId(request.params.requestId)) {
+			return response.status(400).json({ message: 'Invalid rescue report ID.' })
+		}
 		const report = await RescueRequest.findById(request.params.requestId)
 		if (!report) return response.status(404).json({ message: 'Rescue report not found.' })
 
@@ -99,70 +258,89 @@ export async function getRescueRequest(request, response, next) {
 export async function getMyDashboard(request, response, next) {
 	try {
 		const owner = request.user.id
-		const [total, pending, completed, active, recent] = await Promise.all([
+		const [total, pending, accepted, inProgress, completed, recent] = await Promise.all([
 			RescueRequest.countDocuments({ owner }),
-			RescueRequest.countDocuments({ owner, $or: [{ status: 'Pending Verification' }, { verificationStatus: 'Pending Verification' }] }),
+			RescueRequest.countDocuments({
+				owner,
+				status: { $in: ['Pending', 'Submitted', 'Pending Verification', 'Verified', 'Alert Sent'] },
+			}),
+			RescueRequest.countDocuments({ owner, status: { $in: ['Accepted', 'Team Assigned'] } }),
+			RescueRequest.countDocuments({ owner, status: { $in: ['In Progress', 'Rescue in Progress'] } }),
 			RescueRequest.countDocuments({ owner, status: { $in: ['Rescued', 'Completed'] } }),
-			RescueRequest.countDocuments({ owner, status: { $nin: ['Rescued', 'Completed', 'Rejected'] } }),
-			RescueRequest.find({ owner }).sort({ createdAt: -1 }).limit(5),
+			RescueRequest.find({ owner }).sort({ createdAt: -1 }).limit(6),
 		])
-		return response.json({ total, pending, completed, active, recentReports: recent })
+		const active = pending + accepted + inProgress
+		return response.json({
+			total,
+			pending,
+			accepted,
+			inProgress,
+			completed,
+			active,
+			recentReports: recent,
+		})
 	} catch (error) {
 		return next(error)
 	}
 }
 
 export async function createRescueRequest(request, response, next) {
-	let imagePath = ''
+	let storedImage = { imagePath: '', imagePublicId: '', imageStorage: '', imageHash: '' }
 	const body = request.body || {}
-	const idempotencyKey = String(request.get('Idempotency-Key') || '')
-	const animalType = String(body.animalType || '').trim()
-	const phone = String(body.phone || '').trim()
-	const location = String(body.location || '').trim()
-	const description = String(body.description || '').trim()
-	const animalCondition = String(body.animalCondition || '').trim()
-	const emergencyLevel = String(body.emergencyLevel || 'Medium').trim()
-	const preferredTeamId = String(body.preferredTeamId || '').trim()
-	const preferredTeam = rescueTeams.find((team) => team.id === preferredTeamId)
+	const idempotencyKey = String(request.get('Idempotency-Key') || body.idempotencyKey || randomUUID())
+	const animalType = normalizeString(body.animalType, 60)
+	const phone = normalizeString(body.phone, 40)
+	const location = normalizeString(body.location, 500)
+	const description = normalizeString(body.description, 2000)
+	const animalCondition = normalizeString(body.animalCondition || 'Injured', 60)
+	const emergencyLevel = normalizeString(body.emergencyLevel || 'Medium', 20)
+	const preferredTeamId = normalizeString(body.preferredTeamId, 80)
+	const coordinates = parseCoordinates(body.coordinates)
 
 	if (!/^[\w-]{16,80}$/.test(idempotencyKey)) {
 		return response.status(400).json({ message: 'A valid submission key is required. Refresh the form and try again.' })
 	}
-	if (!animalType || animalType.length > 60 || !phone || phone.length > 40 || !location || location.length > 500) {
+	if (!animalType || !phone || !location) {
 		return response.status(400).json({ message: 'Enter the animal type, a valid contact number, and the animal location.' })
 	}
-	if (description.length > 2000) {
-		return response.status(400).json({ message: 'The condition description must be 2,000 characters or fewer.' })
+	if (!ANIMAL_CONDITIONS.includes(animalCondition)) {
+		return response.status(400).json({ message: 'Select a valid animal condition.' })
 	}
-	if (!animalCondition || animalCondition.length > 60) {
-		return response.status(400).json({ message: 'Select the animal condition.' })
-	}
-	if (!['Low', 'Medium', 'High', 'Critical'].includes(emergencyLevel)) {
+	if (!EMERGENCY_LEVELS.includes(emergencyLevel)) {
 		return response.status(400).json({ message: 'Choose a valid emergency level.' })
-	}
-	if (preferredTeamId && !preferredTeam) {
-		return response.status(400).json({ message: 'Choose a valid preferred rescue team.' })
 	}
 
 	try {
 		const existing = await RescueRequest.findOne({ idempotencyKey })
-		if (existing) return response.status(200).json({ report: serializeReport(existing), duplicate: true })
+		if (existing) {
+			return response.status(200).json({ report: serializeReport(existing), duplicate: true })
+		}
 
-		imagePath = await storeAnimalImage(body.imageDataUrl)
-		let imageHash = ''
+		let preferredTeam = null
+		if (preferredTeamId) {
+			preferredTeam = isValidObjectId(preferredTeamId)
+				? await RescueTeam.findById(preferredTeamId)
+				: await RescueTeam.findOne({ slug: preferredTeamId })
+			if (!preferredTeam) {
+				return response.status(400).json({ message: 'Choose a valid preferred rescue team.' })
+			}
+		}
+
+		storedImage = await storeAnimalImageFromRequest(request)
+
 		let duplicateMatchId = null
 		let duplicateSimilarity = null
-		if (imagePath) {
-			const { readFile } = await import('node:fs/promises')
-			const imageBuffer = await readFile(path.join(uploadsDirectory, path.basename(imagePath)))
-			imageHash = createHash('sha256').update(imageBuffer).digest('hex')
-			const previousMatch = await RescueRequest.findOne({ imageHash, _id: { $ne: null } }).sort({ createdAt: -1 })
+		if (storedImage.imageHash) {
+			const previousMatch = await RescueRequest.findOne({ imageHash: storedImage.imageHash }).sort({ createdAt: -1 })
 			if (previousMatch) {
 				duplicateMatchId = previousMatch._id
 				duplicateSimilarity = 100
 			}
 		}
+
 		const requiresVerification = Boolean(duplicateMatchId)
+		const initialStatus = requiresVerification ? 'Pending Verification' : 'Pending'
+
 		const report = await RescueRequest.create({
 			owner: request.user.id,
 			reporterName: request.user.name,
@@ -171,98 +349,359 @@ export async function createRescueRequest(request, response, next) {
 			animalType,
 			animalCondition,
 			emergencyLevel,
-			imagePath,
-			imageHash,
+			imagePath: storedImage.imagePath,
+			imagePublicId: storedImage.imagePublicId,
+			imageStorage: storedImage.imageStorage,
+			imageHash: storedImage.imageHash,
 			duplicateMatchId,
 			duplicateSimilarity,
 			location,
+			coordinates: coordinates || { lat: null, lng: null },
 			description,
-			preferredTeamId,
+			preferredTeamId: preferredTeam ? preferredTeam.id : '',
 			preferredTeamName: preferredTeam?.name || '',
 			verificationStatus: requiresVerification ? 'Suspicious Image' : 'Verified',
 			verificationReason: requiresVerification
-				? 'The uploaded image exactly matches an image used in a previous rescue report.'
+				? 'The uploaded image matches an image used in a previous rescue report.'
 				: 'No duplicate image match was found.',
-			status: requiresVerification ? 'Pending Verification' : 'Submitted',
+			status: initialStatus,
 			timeline: [
-				{ step: 'Report Submitted', at: new Date(), note: 'The rescue report was created.' },
-				{ step: 'Image Verification', at: new Date(), note: requiresVerification ? 'Waiting for image verification.' : 'No duplicate image match was found.' },
+				{
+					step: 'Report Submitted',
+					at: new Date(),
+					note: `Reported by ${request.user.name} (${emergencyLevel} priority).`,
+					byName: request.user.name,
+					byRole: request.user.role,
+				},
+				{
+					step: 'Image Verification',
+					at: new Date(),
+					note: requiresVerification
+						? 'Flagged for admin review (duplicate image detected).'
+						: storedImage.imagePath
+							? `Verified and stored${storedImage.imageStorage === 'cloudinary' ? ' on Cloudinary' : ''}.`
+							: 'No image attached.',
+					byName: 'System',
+					byRole: 'system',
+				},
 			],
 			idempotencyKey,
 		})
 
-		let inAppNotification = true
-		try {
-			await Notification.create({ request: report._id })
-		} catch (error) {
-			inAppNotification = false
-			console.error(`Unable to create in-app notification for report ${report.id}:`, error.message)
-		}
+		const serialized = serializeReport(report)
 
+		// Create real-time in-app notifications
+		const inAppNotification = await createAppNotification({
+			requestId: report._id,
+			audience: 'admin',
+			team: preferredTeam?._id || null,
+			type: requiresVerification ? 'verification' : 'new_report',
+			title: requiresVerification
+				? `Review needed: ${animalType} report`
+				: `New ${emergencyLevel} priority ${animalType} rescue`,
+			message: `${location} · Reported by ${request.user.name}`,
+		})
+
+		emitToRooms(['role:admin', 'role:rescue'], 'rescue:created', serialized)
+
+		// Send confirmation & rescue alert emails (best-effort)
 		let email
 		try {
-			email = await sendReportEmails(serializeReport(report))
+			email = await sendReportEmails(serialized)
 		} catch (error) {
 			console.error(`Unable to initialize email notifications for report ${report.id}:`, error.message)
 			email = { user: 'failed', team: 'failed' }
 		}
 
 		return response.status(201).json({
-			report: serializeReport(report),
-			notifications: { inApp: inAppNotification, email },
+			report: serialized,
+			notifications: { inApp: Boolean(inAppNotification), email },
 		})
 	} catch (error) {
 		if (error.code === 11000) {
 			const existing = await RescueRequest.findOne({ idempotencyKey })
 			if (existing) {
-				await removeStoredImage(imagePath)
+				await removeStoredImage(storedImage)
 				return response.status(200).json({ report: serializeReport(existing), duplicate: true })
 			}
 		}
-
-		await removeStoredImage(imagePath)
+		await removeStoredImage(storedImage)
 		return next(error)
 	}
 }
 
 export async function updateRescueStatus(request, response, next) {
-	const status = String(request.body.status || '')
-	if (!allowedStatuses.includes(status)) {
+	if (!isValidObjectId(request.params.requestId)) {
+		return response.status(400).json({ message: 'Invalid rescue report ID.' })
+	}
+
+	const status = normalizeString(request.body?.status, 40)
+	const note = normalizeString(request.body?.note, 400)
+
+	if (!ALL_STATUSES.includes(status)) {
 		return response.status(400).json({ message: 'Choose a valid rescue status.' })
 	}
 
 	try {
-		const updates = { status }
-		if (status === 'Team Assigned' && request.body.assignedTeamName) {
-			updates.assignedTeamName = String(request.body.assignedTeamName).trim().slice(0, 100)
-		}
-		const report = await RescueRequest.findByIdAndUpdate(
-			request.params.requestId,
-			{
-				$set: updates,
-				$push: { timeline: { step: status, at: new Date(), note: 'The rescue status was updated.' } },
-			},
-			{ new: true, runValidators: true },
-		)
+		const report = await RescueRequest.findById(request.params.requestId)
 		if (!report) return response.status(404).json({ message: 'Rescue report not found.' })
-		return response.json(report)
+
+		report.status = status
+
+		// Optionally assign team inline
+		if (request.body?.assignedTeamId && isValidObjectId(request.body.assignedTeamId)) {
+			const team = await RescueTeam.findById(request.body.assignedTeamId)
+			if (team) {
+				report.assignedTeam = team._id
+				report.assignedTeamName = team.name
+			}
+		} else if (request.body?.assignedTeamName) {
+			report.assignedTeamName = normalizeString(request.body.assignedTeamName, 120)
+		} else if (request.user.role === 'rescue' && !report.assignedTeam && request.user.teamId) {
+			const team = await RescueTeam.findById(request.user.teamId)
+			if (team) {
+				report.assignedTeam = team._id
+				report.assignedTeamName = team.name
+			}
+		}
+
+		report.timeline.push({
+			step: status,
+			at: new Date(),
+			note: note || `Status updated to ${status} by ${request.user.name}.`,
+			byName: request.user.name,
+			byRole: request.user.role,
+		})
+
+		await report.save()
+		const serialized = serializeReport(report)
+
+		// Notify report owner in real-time
+		await createAppNotification({
+			requestId: report._id,
+			recipient: report.owner,
+			audience: 'user',
+			type: 'status_update',
+			title: `Status update: ${status}`,
+			message: `Your ${report.animalType} report at ${report.location} is now "${status}".${report.assignedTeamName ? ` Team: ${report.assignedTeamName}.` : ''}`,
+		})
+
+		emitAll('rescue:updated', { id: serialized.id, status: serialized.status, assignedTeamName: serialized.assignedTeamName })
+		return response.json(serialized)
+	} catch (error) {
+		return next(error)
+	}
+}
+
+export async function assignTeamToRequest(request, response, next) {
+	if (!isValidObjectId(request.params.requestId)) {
+		return response.status(400).json({ message: 'Invalid rescue report ID.' })
+	}
+
+	const teamId = normalizeString(request.body?.teamId, 80)
+	const note = normalizeString(request.body?.note, 400)
+	if (!teamId) return response.status(400).json({ message: 'Choose a rescue team to assign.' })
+
+	try {
+		const team = isValidObjectId(teamId)
+			? await RescueTeam.findById(teamId)
+			: await RescueTeam.findOne({ slug: teamId })
+		if (!team) return response.status(404).json({ message: 'Rescue team not found.' })
+
+		const report = await RescueRequest.findById(request.params.requestId)
+		if (!report) return response.status(404).json({ message: 'Rescue report not found.' })
+
+		report.assignedTeam = team._id
+		report.assignedTeamName = team.name
+		if (['Pending', 'Submitted', 'Verified', 'Alert Sent'].includes(report.status)) {
+			report.status = 'Accepted'
+		}
+		report.timeline.push({
+			step: 'Team Assigned',
+			at: new Date(),
+			note: note || `Assigned to ${team.name} (${team.area}) by ${request.user.name}.`,
+			byName: request.user.name,
+			byRole: request.user.role,
+		})
+		await report.save()
+		const serialized = serializeReport(report)
+
+		await Promise.all([
+			createAppNotification({
+				requestId: report._id,
+				recipient: report.owner,
+				audience: 'user',
+				type: 'team_assigned',
+				title: `Rescue team assigned: ${team.name}`,
+				message: `${team.name} (${team.area}) has been assigned to your ${report.animalType} report.`,
+			}),
+			createAppNotification({
+				requestId: report._id,
+				team: team._id,
+				audience: 'rescue',
+				type: 'team_assigned',
+				title: `New assignment: ${report.animalType} rescue`,
+				message: `${report.location} (${report.emergencyLevel} priority) assigned to ${team.name}.`,
+			}),
+		])
+
+		emitToRooms([`user:${String(report.owner)}`, `team:${team.id}`, 'role:admin'], 'rescue:assigned', serialized)
+		return response.json(serialized)
 	} catch (error) {
 		return next(error)
 	}
 }
 
 export async function acceptRescueRequest(request, response, next) {
-	const acceptingTeam = rescueTeams.find((team) => String(team.id) === String(request.body.teamId))
-	if (!acceptingTeam) return response.status(404).json({ message: 'Rescue team not found.' })
+	if (!isValidObjectId(request.params.requestId)) {
+		return response.status(400).json({ message: 'Invalid rescue report ID.' })
+	}
 
 	try {
-		const report = await RescueRequest.findByIdAndUpdate(
-			request.params.requestId,
-			{ $set: { status: 'Team Assigned', assignedTeamName: acceptingTeam.name } },
-			{ new: true, runValidators: true },
-		)
+		const requestedTeamId = request.body?.teamId || request.user.teamId
+		let acceptingTeam = null
+
+		if (requestedTeamId) {
+			acceptingTeam = isValidObjectId(requestedTeamId)
+				? await RescueTeam.findById(requestedTeamId)
+				: await RescueTeam.findOne({ slug: requestedTeamId })
+		}
+		if (!acceptingTeam) {
+			acceptingTeam = await RescueTeam.findOne({
+				$or: [{ owner: request.user.id }, { members: request.user.id }],
+			})
+		}
+
+		const report = await RescueRequest.findById(request.params.requestId)
 		if (!report) return response.status(404).json({ message: 'Rescue report not found.' })
-		return response.json(report)
+
+		const teamName = acceptingTeam?.name || request.user.name
+		if (acceptingTeam) report.assignedTeam = acceptingTeam._id
+		report.assignedTeamName = teamName
+		report.status = 'Accepted'
+		report.timeline.push({
+			step: 'Accepted',
+			at: new Date(),
+			note: `Accepted by ${teamName}. Rescue team is preparing to respond.`,
+			byName: request.user.name,
+			byRole: request.user.role,
+		})
+		await report.save()
+		const serialized = serializeReport(report)
+
+		await createAppNotification({
+			requestId: report._id,
+			recipient: report.owner,
+			audience: 'user',
+			type: 'status_update',
+			title: `Request accepted by ${teamName}`,
+			message: `${teamName} has accepted your ${report.animalType} rescue request at ${report.location}.`,
+		})
+
+		emitToRooms([`user:${String(report.owner)}`, 'role:admin', 'role:rescue'], 'rescue:updated', serialized)
+		return response.json(serialized)
+	} catch (error) {
+		return next(error)
+	}
+}
+
+export async function listMyNotifications(request, response, next) {
+	try {
+		let query = {}
+		if (request.user.role === 'admin') {
+			query = { audience: { $in: ['admin', 'rescue', 'all'] } }
+		} else if (request.user.role === 'rescue') {
+			query = {
+				$or: [
+					{ recipient: request.user.id },
+					{ audience: 'rescue', team: null },
+					...(request.user.teamId ? [{ team: request.user.teamId }] : []),
+				],
+			}
+		} else {
+			query = { recipient: request.user.id }
+		}
+
+		const entries = await Notification.find(query)
+			.sort({ createdAt: -1 })
+			.limit(40)
+			.populate({
+				path: 'request',
+				select: 'animalType location status emergencyLevel imagePath reporterName createdAt assignedTeamName',
+			})
+			.lean()
+
+		const userIdStr = String(request.user.id)
+		const notifications = entries.map((entry) => {
+			const isRead = Boolean(entry.readAt) || (Array.isArray(entry.readBy) && entry.readBy.some((id) => String(id) === userIdStr))
+			return {
+				id: String(entry._id),
+				type: entry.type,
+				title: entry.title || (entry.request ? `${entry.request.animalType} rescue request` : 'Notification'),
+				message: entry.message || (entry.request ? entry.request.location : ''),
+				createdAt: entry.createdAt,
+				readAt: isRead ? (entry.readAt || entry.updatedAt || entry.createdAt) : null,
+				request: entry.request
+					? {
+						id: String(entry.request._id),
+						animalType: entry.request.animalType,
+						location: entry.request.location,
+						status: entry.request.status,
+						emergencyLevel: entry.request.emergencyLevel,
+						imagePath: entry.request.imagePath,
+						reporterName: entry.request.reporterName,
+						assignedTeamName: entry.request.assignedTeamName,
+						createdAt: entry.request.createdAt,
+					}
+					: null,
+			}
+		})
+
+		const unreadCount = notifications.filter((n) => !n.readAt).length
+		return response.json({ notifications, unreadCount })
+	} catch (error) {
+		return next(error)
+	}
+}
+
+export async function markMyNotificationRead(request, response, next) {
+	try {
+		if (!isValidObjectId(request.params.notificationId)) {
+			return response.status(400).json({ message: 'Invalid notification ID.' })
+		}
+		const notification = await Notification.findByIdAndUpdate(
+			request.params.notificationId,
+			{ $addToSet: { readBy: request.user.id }, $set: { readAt: new Date() } },
+			{ new: true },
+		)
+		if (!notification) return response.status(404).json({ message: 'Notification not found.' })
+		return response.json({ id: notification.id, readAt: notification.readAt })
+	} catch (error) {
+		return next(error)
+	}
+}
+
+export async function markAllNotificationsRead(request, response, next) {
+	try {
+		let query = {}
+		if (request.user.role === 'admin') {
+			query = { audience: { $in: ['admin', 'rescue', 'all'] } }
+		} else if (request.user.role === 'rescue') {
+			query = {
+				$or: [
+					{ recipient: request.user.id },
+					{ audience: 'rescue', team: null },
+					...(request.user.teamId ? [{ team: request.user.teamId }] : []),
+				],
+			}
+		} else {
+			query = { recipient: request.user.id }
+		}
+		await Notification.updateMany(query, {
+			$addToSet: { readBy: request.user.id },
+			$set: { readAt: new Date() },
+		})
+		return response.json({ success: true })
 	} catch (error) {
 		return next(error)
 	}
