@@ -1,5 +1,7 @@
 import { Link } from 'react-router-dom'
 import { ArrowUp, Heart, PawPrint, PhoneCall } from 'lucide-react'
+import InstallAppButton from './InstallAppButton.jsx'
+import QrCodeButton from './QrCodeModal.jsx'
 
 export default function Footer() {
 	return (
@@ -18,6 +20,10 @@ export default function Footer() {
 						<p className="text-xs leading-relaxed text-[var(--ink-muted)] max-w-xs">
 							Connecting compassionate citizens with dedicated animal rescue teams through real-time GPS reporting and coordinated care.
 						</p>
+						<div className="flex flex-wrap items-center gap-2 pt-1">
+							<InstallAppButton variant="navbar" />
+							<QrCodeButton />
+						</div>
 					</div>
 
 					<div>

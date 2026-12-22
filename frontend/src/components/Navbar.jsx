@@ -16,6 +16,7 @@ import {
 import { useAuth } from '../context/AuthContext.jsx'
 import { useSocket } from '../hooks/useSocket.js'
 import { rescueService } from '../services/rescueService.js'
+import InstallAppButton from './InstallAppButton.jsx'
 
 function getInitials(user) {
 	const name = user?.name || user?.email || ''
@@ -145,6 +146,7 @@ export default function Navbar() {
 				</nav>
 
 				<div className="flex items-center gap-2.5">
+					<InstallAppButton variant="navbar" className="hidden sm:inline-flex" />
 					{user && (
 						<div className="relative" ref={notifRef}>
 							<button
@@ -289,7 +291,9 @@ export default function Navbar() {
 									{link.label}
 								</Link>
 							))}
-							<div className="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2">
+							<div className="pt-2 border-t border-[var(--border-subtle)] space-y-2.5">
+								<InstallAppButton variant="button" className="w-full justify-center" />
+								<div className="flex items-center justify-between gap-2">
 								{user ? (
 									<>
 										<div className="flex items-center gap-2.5 min-w-0">
@@ -319,6 +323,7 @@ export default function Navbar() {
 										</Link>
 									</div>
 								)}
+								</div>
 							</div>
 						</div>
 					</motion.div>

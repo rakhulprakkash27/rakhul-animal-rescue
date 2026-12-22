@@ -9,6 +9,7 @@ import {
 	Loader2,
 	Phone,
 	ShieldCheck,
+	WifiOff,
 } from 'lucide-react'
 import ImageUploader from '../components/ImageUploader.jsx'
 import LocationPicker from '../components/LocationPicker.jsx'
@@ -16,6 +17,7 @@ import Navbar from '../components/Navbar.jsx'
 import Footer from '../components/Footer.jsx'
 import { useToast } from '../components/ToastProvider.jsx'
 import { useAuth } from '../context/AuthContext.jsx'
+import { useOnlineStatus } from '../hooks/useOnlineStatus.js'
 import { rescueService } from '../services/rescueService.js'
 
 const ANIMAL_TYPES = ['Dog', 'Cat', 'Bird', 'Cow', 'Other']
@@ -33,6 +35,7 @@ function getErrorMessage(error) {
 
 export default function ReportAnimal() {
 	const { user } = useAuth()
+	const isOnline = useOnlineStatus()
 	const toast = useToast()
 
 	const [teams, setTeams] = useState([])
@@ -91,6 +94,12 @@ export default function ReportAnimal() {
 		event.preventDefault()
 		if (isSubmitting) return
 
+		// Strict offline guard: NEVER fake success when offline
+		if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+			toast('You are offline. Reconnect to the internet before submitting your rescue report.', 'error')
+			return
+		}
+
 		if (!location.trim()) {
 			toast('Please enter or pin the animal location.', 'error')
 			return
@@ -118,6 +127,9 @@ export default function ReportAnimal() {
 			}
 
 			const { data } = await rescueService.createRequest(formData, idempotencyKey.current)
+			if (!data?.report?.id) {
+				throw new Error('Server did not confirm receipt of the rescue report.')
+			}
 			setSubmittedReport(data.report)
 
 			toast(
@@ -379,14 +391,25 @@ export default function ReportAnimal() {
 								</select>
 							</div>
 
+							{!isOnline && (
+								<div role="alert" className="flex items-start gap-2.5 rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 p-3.5 text-xs font-medium text-amber-900 dark:text-amber-200">
+									<WifiOff className="h-4 w-4 shrink-0 mt-0.5" />
+									<span>You are currently offline. Your draft is safe here — reconnect to send this alert to rescue teams.</span>
+								</div>
+							)}
+
 							<button
 								type="submit"
-								disabled={isSubmitting}
-								className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-600 py-4 text-sm font-bold text-white shadow-lg shadow-emerald-600/25 hover:bg-emerald-700 disabled:opacity-65 transition-all cursor-pointer"
+								disabled={isSubmitting || !isOnline}
+								className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-600 py-4 text-sm font-bold text-white shadow-lg shadow-emerald-600/25 hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed transition-all cursor-pointer"
 							>
-								{isSubmitting ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-								{isSubmitting ? 'Sending rescue alert…' : 'Send rescue alert'}
-								{!isSubmitting && <ArrowUpRight className="h-4 w-4" />}
+								{isSubmitting ? <Loader2 className="h-4 w-4 animate-spin" /> : !isOnline ? <WifiOff className="h-4 w-4" /> : null}
+								{isSubmitting
+									? 'Sending rescue alert…'
+									: !isOnline
+										? 'Offline — waiting for connection'
+										: 'Send rescue alert'}
+								{!isSubmitting && isOnline && <ArrowUpRight className="h-4 w-4" />}
 							</button>
 
 							<p className="flex items-start gap-2 text-[11px] text-[var(--ink-muted)] leading-relaxed">

@@ -145,6 +145,22 @@ db.users.updateOne({ email: "admin@example.com" }, { $set: { role: "admin" } })
 
 In MongoDB Atlas → **Network Access**, allow connections from your Render server IPs (or `0.0.0.0/0` for Render's dynamic outbound IPs) while using a strong database user password.
 
+## Progressive Web App (PWA)
+
+Animal Rescue is configured as an installable standalone PWA via `vite-plugin-pwa`:
+
+- **App Name**: `Animal Rescue` (`display: standalone`, emerald theme `#059669`, cream splash background `#f8f9f4`)
+- **Icons**: `192×192`, `512×512`, maskable `192×192` & `512×512`, and `180×180` Apple Touch Icon
+- **Offline Safety**: Static assets and UI shell are cached safely via Workbox; `/api/*`, `/socket.io/*`, and `/uploads/*` always use `NetworkOnly` so live rescue reports and auth calls are never faked or stale.
+- **Offline Reporting Guard**: A sticky offline banner appears immediately when the device loses connection, and the report submit button stays disabled until connectivity returns.
+- **Camera & GPS**: Mobile devices support direct camera capture (`capture="environment"`) and GPS location pinning over HTTPS (`Permissions-Policy: camera=(self), geolocation=(self)`).
+
+### Installing Animal Rescue
+
+- **Android (Chrome / Edge)**: Open the public HTTPS URL → tap **Install App** in the header/footer (or browser menu `⋮` → **Install app**).
+- **iPhone / iPad (Safari)**: Open the public HTTPS URL in Safari → tap **Share** (`↑`) → **Add to Home Screen** → **Add**.
+- **Laptop / Desktop (Windows / macOS — Chrome / Edge)**: Click the **Install icon** in the address bar or click **Install App** in the app navigation.
+
 ## Key API Endpoints
 
 | Method | Endpoint | Access | Purpose |
